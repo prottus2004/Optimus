@@ -1,3 +1,19 @@
+# ---------------------------------------------------------------------------
+# Neural brain shim — imported at module level so that co_brain.py and any
+# other caller that does `from Automation.Automation_Brain import Auto_main_brain`
+# transparently gets the neural pipeline when available.
+#
+# The original Auto_main_brain implementation is preserved below as
+# _legacy_Auto_main_brain and is used as a fallback.
+# ---------------------------------------------------------------------------
+try:
+    from brain.orchestrator import process_command as _neural_process_command
+    _NEURAL_BRAIN_AVAILABLE = True
+except Exception as _nb_err:
+    _NEURAL_BRAIN_AVAILABLE = False
+    print(f"[Automation_Brain] Neural brain not available ({_nb_err}); "
+          "using legacy keyword router.")
+
 from Automation.open_App import open_App
 import shutil
 from Automation.Web_Open import openweb
@@ -746,14 +762,20 @@ browser_commands = [
     "browser task manager"
 ]   
 
-def Auto_main_brain(text):
+def _legacy_Auto_main_brain(text):
     import re
-    """Main logic hub for processing user commands."""
+    """Legacy keyword-based logic hub for processing user commands.
+    
+    This function is preserved for backward compatibility and as a fallback
+    when the neural brain (brain/orchestrator.py) is unavailable.
+    New code should call Auto_main_brain() which delegates to the neural
+    pipeline first.
+    """
     final_spoken_response = ""
     try:
         cmd = text.lower()
         original_command = text # Keep original for language detection
-        print(f"Auto_main_brain processing: '{cmd}'")
+        print(f"[Legacy] Auto_main_brain processing: '{cmd}'")
 
         # --- Check for Coding Intent FIRST ---
         # --- Check for Coding Intent FIRST ---
@@ -1001,3 +1023,27 @@ def Auto_main_brain(text):
              # Don't clear if it was a recycle bin command where clear_file might interfere
               if "recycle bin" not in text.lower():
                   clear_file() # Clear input after processing general commands
+
+
+# ---------------------------------------------------------------------------
+# Public entry point — delegates to the neural brain, falls back to legacy.
+# ---------------------------------------------------------------------------
+
+def Auto_main_brain(text: str):
+    """
+    Public command dispatcher.
+
+    Preferred path  : brain.orchestrator.process_command (neural, LLM-driven)
+    Fallback path   : _legacy_Auto_main_brain (keyword if/elif router)
+
+    Existing callers (co_brain.py, tests, etc.) continue to work unchanged
+    because this function preserves the original signature.
+    """
+    if _NEURAL_BRAIN_AVAILABLE:
+        try:
+            _neural_process_command(text)
+            return
+        except Exception as neural_err:
+            print(f"[Auto_main_brain] Neural brain error: {neural_err}. "
+                  "Falling back to legacy router.")
+    _legacy_Auto_main_brain(text)
