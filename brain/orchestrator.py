@@ -18,16 +18,42 @@ For purely conversational answers (no tool call), the LLM-generated
 answer is spoken directly.
 """
 
-
 import logging
 import os
+import re
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Tools that handle their own TTS internally — we skip speaking for these
+# unless they return a non-trivial string result.
+# ---------------------------------------------------------------------------
+_SELF_SPEAKING_TOOLS = frozenset({
+    "trip_planner",
+    "transport_booking",
+    "social_media",
+    "youtube_action",
+    "write_code",
+    "recycle_bin",
+    "play_music",
+    "pause_music",
+    "resume_music",
+    "next_track",
+    "close_app",
+    "window_state",
+    "browser_action",
+    "search",
+    "open_app",
+    "open_website",
+    "send_email",
+})
+
+_TRIVIAL_OUTPUTS = {"ok", "none", "", "true", "false"}
 
 
 def process_command(utterance: str) -> None:
     """
-    Full neural pipeline: utterance → intent → tool execution → spoken response.
+    Full neural pipeline: utterance -> intent -> tool execution -> spoken response.
 
     Parameters
     ----------
@@ -51,7 +77,7 @@ def process_command(utterance: str) -> None:
     ctx_data = memory.get_context_for_llm(max_turns=10)
     history = ctx_data.get("history", [])
     preferences = ctx_data.get("preferences", {})
-    user_name = preferences.get("user_name", "Sir")
+    user_name = str(preferences.get("user_name", "Sir"))
 
     # ------------------------------------------------------------------
     # 2. Intent routing
@@ -93,27 +119,20 @@ def process_command(utterance: str) -> None:
     # 5. Generate and speak response for each result
     # ------------------------------------------------------------------
     for result in results:
-        # Tools that handle their own TTS (trip planner, transport booking,
-        # social media, youtube, code writer, recycle bin) return None or
-        # a short status string. We only speak if there's something to say.
         output = result.output
+        output_str = str(output).strip().lower() if output is not None else ""
 
-        # Skip speaking if the tool already spoke (output is None or empty
-        # and no error)
-        _SELF_SPEAKING_TOOLS = {
-            "trip_planner", "transport_booking", "social_media",
-            "youtube_action", "write_code", "recycle_bin",
-            "play_music", "pause_music", "resume_music", "next_track",
-            "close_app", "window_state", "browser_action", "search",
-        }
-
-        if result.tool_name in _SELF_SPEAKING_TOOLS and result.success:
+        if result.success and result.tool_name in _SELF_SPEAKING_TOOLS:
             # These tools speak themselves; only speak if there's an
-            # explicit non-empty string output that isn't just "ok"
-            if output and str(output).lower() not in ("ok", "none", ""):
+            # explicit non-trivial string output
+            if output and output_str not in _TRIVIAL_OUTPUTS:
                 _speak_text(str(output))
+            # Record success silently
+            if output:
+                memory.record_assistant_response(str(output)[:300])
             continue
 
+        # For tools that don't speak themselves, generate a natural response
         ctx = ResponseContext(
             tool_name=result.tool_name,
             args=result.args,
@@ -136,14 +155,17 @@ def process_command(utterance: str) -> None:
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _speak_text(text: str):
+def _speak_text(text: str) -> None:
     """Speak *text* via Fast_DF_TTS.speak_stream, splitting into sentences."""
-    import re
     from TextToSpeech.Fast_DF_TTS import speak_stream, speak
 
     if not text:
         return
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+|\n+", text)
+        if s.strip()
+    ]
     if sentences:
         speak_stream(sentences)
     else:

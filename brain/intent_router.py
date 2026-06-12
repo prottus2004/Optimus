@@ -8,12 +8,12 @@ Flow
 ----
 1. Build a system prompt that lists all registered tools with their schemas.
 2. Inject recent conversation history and user preferences from memory.
-3. Ask the LLM to return a JSON array of tool calls (or a single conversational
-   answer if no automation intent matches).
+3. Ask the LLM to return a JSON object describing tool calls or a conversational
+   answer when no automation intent matches.
 4. Parse and validate the response; fall back to general_qa on any error.
 
-The router also supports multi-step commands in a single utterance:
-    "open spotify and play Shape of You" → [open_app, play_music]
+The router supports multi-step commands in a single utterance:
+    "open spotify and play Shape of You" -> [open_app, play_music]
 
 Environment variables
 ---------------------
@@ -21,36 +21,28 @@ Environment variables
     INTENT_ROUTER_TEMPERATURE (default: 0.1)
 """
 
-
 import json
 import logging
-import re
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from brain.llm_provider import llm_chat_json, llm_chat
-from brain.tool_registry import get_registry
+from brain.tool_registry import get_registry, ToolCall  # ToolCall lives in tool_registry
 
 logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
 
 @dataclass
-class ToolCall:
-    """A single resolved tool call with its arguments."""
-    tool_name: str
-    args: Dict[str, Any] = field(default_factory=dict)
-    raw_intent: str = ""          # The original utterance fragment
-
-
-@dataclass
 class RouterResult:
     """Result returned by the intent router."""
-    tool_calls: list[ToolCall] = field(default_factory=list)
-    is_conversational: bool = False   # True → no automation, just Q&A
-    conversational_answer: str = ""   # Pre-generated answer (optional)
+    tool_calls: List[ToolCall] = field(default_factory=list)
+    is_conversational: bool = False    # True -> no automation, just Q&A
+    conversational_answer: str = ""    # Pre-generated answer (optional)
     raw_utterance: str = ""
 
 
@@ -68,10 +60,12 @@ Your ONLY job is to parse the user's utterance and return a JSON response.
 ## Instructions
 1. Analyse the user's utterance carefully, including implied meaning.
    Examples of implied intent:
-   - "it's too loud in here"  → volume_control(direction="down")
-   - "I'm bored, put something on" → play_music(track="something", platform="spotify")
-   - "what time is it?" → get_time()
-   - "open youtube and search for lo-fi music" → [open_website(url_or_query="youtube.com"), search(query="lo-fi music")]
+   - "it's too loud in here"  -> volume_control(direction="down")
+   - "I'm bored, put something on" -> play_music(track="random", platform="spotify")
+   - "what time is it?" -> get_time()
+   - "open youtube and search for lo-fi music" -> [open_website(url_or_query="youtube.com"), search(query="lo-fi music")]
+   - "close chrome" -> close_app(target="chrome")
+   - "make the window bigger" -> window_state(action="maximize")
 
 2. If the utterance maps to one or more automation tools, return:
 {{
@@ -93,18 +87,14 @@ Your ONLY job is to parse the user's utterance and return a JSON response.
    - For multi-step commands, include ALL steps in the "calls" array in order.
    - If a required argument cannot be inferred, use a sensible default or omit it.
    - Prefer specific tools over general_qa whenever possible.
-   - For play_music with no specific song, use track="random" and let the system decide.
+   - For play_music with no specific song, use track="random".
    - Never invent tool names not in the list above.
+   - For volume: "too loud" -> direction="down", "can't hear" -> direction="up".
+   - For window_state: action must be exactly "maximize" or "minimize".
 
 ## User Context
 {context}
 """
-
-_FALLBACK_TOOL_CALL = ToolCall(
-    tool_name="general_qa",
-    args={"question": ""},
-    raw_intent="",
-)
 
 
 # ---------------------------------------------------------------------------
@@ -134,34 +124,43 @@ class IntentRouter:
     ) -> str:
         parts = []
         if preferences:
-            prefs_str = ", ".join(f"{k}: {v}" for k, v in list(preferences.items())[:5])
-            parts.append(f"User preferences: {prefs_str}")
+            # Only include non-internal preference keys (skip cmd_freq:* etc.)
+            display_prefs = {
+                k: v for k, v in preferences.items()
+                if not k.startswith("cmd_freq:") and not k.startswith("fav_")
+            }
+            if display_prefs:
+                prefs_str = ", ".join(
+                    f"{k}: {v}" for k, v in list(display_prefs.items())[:5]
+                )
+                parts.append(f"User preferences: {prefs_str}")
+
+            # Summarise favourite apps/sites for context
+            fav_apps = [
+                k.replace("fav_app:", "") for k, v in preferences.items()
+                if k.startswith("fav_app:") and isinstance(v, int) and v > 1
+            ]
+            if fav_apps:
+                parts.append(f"Frequently used apps: {', '.join(fav_apps[:5])}")
+
         if history:
             recent = history[-4:]  # last 4 turns
-            turns = []
-            for turn in recent:
-                role = turn.get("role", "user")
-                content = turn.get("content", "")
-                turns.append(f"  {role}: {content}")
+            turns = [
+                f"  {turn.get('role', 'user')}: {turn.get('content', '')}"
+                for turn in recent
+            ]
             parts.append("Recent conversation:\n" + "\n".join(turns))
+
         return "\n".join(parts) if parts else ""
 
     def _parse_llm_response(self, raw: Any, utterance: str) -> RouterResult:
         """Parse the LLM JSON response into a RouterResult."""
         if isinstance(raw, str):
-            # Shouldn't happen with chat_json, but handle gracefully
             try:
                 raw = json.loads(raw)
             except json.JSONDecodeError:
                 logger.warning("LLM returned non-JSON string; falling back to general_qa.")
-                return RouterResult(
-                    tool_calls=[ToolCall(
-                        tool_name="general_qa",
-                        args={"question": utterance},
-                        raw_intent=utterance,
-                    )],
-                    raw_utterance=utterance,
-                )
+                return self._fallback_result(utterance)
 
         response_type = raw.get("type", "")
 
@@ -178,26 +177,25 @@ class IntentRouter:
             for call in calls_raw:
                 tool_name = call.get("tool", "")
                 args = call.get("args", {})
-                # Validate tool exists
                 if not self._registry.get(tool_name):
-                    logger.warning("LLM returned unknown tool '%s'; skipping.", tool_name)
+                    logger.warning(
+                        "LLM returned unknown tool '%s'; skipping.", tool_name
+                    )
                     continue
                 tool_calls.append(ToolCall(
                     tool_name=tool_name,
-                    args=args,
+                    args=args if isinstance(args, dict) else {},
                     raw_intent=utterance,
                 ))
             if not tool_calls:
-                # All tools were invalid; fall back
-                tool_calls = [ToolCall(
-                    tool_name="general_qa",
-                    args={"question": utterance},
-                    raw_intent=utterance,
-                )]
+                return self._fallback_result(utterance)
             return RouterResult(tool_calls=tool_calls, raw_utterance=utterance)
 
-        # Unknown type — fall back
         logger.warning("Unexpected LLM response type '%s'; falling back.", response_type)
+        return self._fallback_result(utterance)
+
+    def _fallback_result(self, utterance: str) -> RouterResult:
+        """Return a general_qa fallback when routing fails."""
         return RouterResult(
             tool_calls=[ToolCall(
                 tool_name="general_qa",
@@ -238,7 +236,6 @@ class IntentRouter:
             {"role": "user", "content": utterance},
         ]
 
-        import os
         max_tokens = int(os.getenv("INTENT_ROUTER_MAX_TOKENS", "512"))
         temperature = float(os.getenv("INTENT_ROUTER_TEMPERATURE", "0.1"))
 
@@ -250,7 +247,7 @@ class IntentRouter:
             )
             result = self._parse_llm_response(raw_response, utterance)
             logger.info(
-                "Routed '%s' → %s",
+                "Routed '%s' -> %s",
                 utterance[:60],
                 [tc.tool_name for tc in result.tool_calls]
                 if not result.is_conversational
@@ -259,19 +256,17 @@ class IntentRouter:
             return result
 
         except Exception as exc:
-            logger.error("Intent routing failed: %s. Falling back to general_qa.", exc)
-            return RouterResult(
-                tool_calls=[ToolCall(
-                    tool_name="general_qa",
-                    args={"question": utterance},
-                    raw_intent=utterance,
-                )],
-                raw_utterance=utterance,
+            logger.error(
+                "Intent routing failed: %s. Falling back to general_qa.", exc
             )
+            return self._fallback_result(utterance)
 
 
+# ---------------------------------------------------------------------------
 # Module-level singleton
-_router = None  # type: Optional[IntentRouter]
+# ---------------------------------------------------------------------------
+
+_router: Optional[IntentRouter] = None
 
 
 def get_router() -> IntentRouter:
