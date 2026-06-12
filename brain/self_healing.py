@@ -15,7 +15,6 @@ Environment variables
     SELF_HEALING_TIMEOUT      (default: 30 seconds per attempt)
 """
 
-
 import logging
 import os
 import time
@@ -25,11 +24,12 @@ from typing import Any, Dict, List, Optional
 
 from brain.llm_provider import llm_chat_json
 from brain.memory import get_memory
-from brain.tool_registry import get_registry, ToolCall
+from brain.tool_registry import get_registry, ToolCall  # ToolCall lives in tool_registry
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = int(os.getenv("SELF_HEALING_MAX_RETRIES", "2"))
+
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -45,7 +45,7 @@ class ExecutionResult:
     error: str = ""
     retries: int = 0
     duration_ms: int = 0
-    apology: str = ""          # Set when all retries are exhausted
+    apology: str = ""  # Set when all retries are exhausted
 
 
 # ---------------------------------------------------------------------------
@@ -81,11 +81,7 @@ Respond with ONLY valid JSON in one of these two forms:
 """
 
 
-def _ask_llm_for_fix(
-    tool_name: str,
-    args: dict,
-    error: str,
-) -> dict:
+def _ask_llm_for_fix(tool_name: str, args: dict, error: str) -> dict:
     """
     Ask the LLM to analyse the failure and suggest a corrected call.
     Returns a dict with keys: action ("retry" | "give_up"), tool, args, reason.
@@ -161,7 +157,10 @@ class Supervisor:
 
             except Exception as exc:
                 duration_ms = int((time.time() - start) * 1000)
-                last_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-800:]}"
+                last_error = (
+                    f"{type(exc).__name__}: {exc}\n"
+                    f"{traceback.format_exc()[-800:]}"
+                )
                 logger.warning(
                     "Tool '%s' failed (attempt %d/%d): %s",
                     tool_name, retries + 1, MAX_RETRIES + 1, exc,
@@ -183,7 +182,9 @@ class Supervisor:
                         args = new_args if isinstance(new_args, dict) else args
                     else:
                         # LLM says give up
-                        reason = fix.get("reason", "I encountered an unrecoverable error.")
+                        reason = fix.get(
+                            "reason", "I encountered an unrecoverable error."
+                        )
                         self._memory.log_task(
                             tool=tool_name,
                             args=args,
@@ -224,7 +225,7 @@ class Supervisor:
             apology=apology,
         )
 
-    def execute_many(self, tool_calls: list[ToolCall]) -> list[ExecutionResult]:
+    def execute_many(self, tool_calls: List[ToolCall]) -> List[ExecutionResult]:
         """Execute a list of tool calls sequentially, stopping on critical failure."""
         results = []
         for tc in tool_calls:
@@ -243,7 +244,7 @@ class Supervisor:
 # Module-level singleton
 # ---------------------------------------------------------------------------
 
-_supervisor = None  # type: Optional[Supervisor]
+_supervisor: Optional[Supervisor] = None
 
 
 def get_supervisor() -> Supervisor:
@@ -258,6 +259,6 @@ def supervised_execute(tool_call: ToolCall) -> ExecutionResult:
     return get_supervisor().execute(tool_call)
 
 
-def supervised_execute_many(tool_calls: list[ToolCall]) -> list[ExecutionResult]:
+def supervised_execute_many(tool_calls: List[ToolCall]) -> List[ExecutionResult]:
     """Convenience wrapper for multi-step execution."""
     return get_supervisor().execute_many(tool_calls)

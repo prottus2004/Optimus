@@ -10,11 +10,12 @@ Each tool is a dataclass with:
     execute()   : calls the underlying Automation/ function
 
 The ToolRegistry collects all tools and exposes:
-    registry.get(name)          -> Tool
-    registry.schema_for_prompt()-> JSON-serialisable list for the LLM
-    registry.execute(name, args)-> Any
-"""
+    registry.get(name)           -> Tool
+    registry.schema_for_prompt() -> JSON-serialisable list for the LLM
+    registry.execute(name, args) -> Any
 
+ToolCall is also defined here (not in intent_router) to avoid circular imports.
+"""
 
 import datetime
 import logging
@@ -27,6 +28,18 @@ from typing import Any, Callable, Dict, List, Optional, Type
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# ToolCall — defined here so self_healing and intent_router can both import it
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ToolCall:
+    """A single resolved tool call with its arguments."""
+    tool_name: str
+    args: Dict[str, Any] = field(default_factory=dict)
+    raw_intent: str = ""  # The original utterance fragment
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +114,7 @@ class NextTrackParams(ToolParams):
 
 class VolumeParams(ToolParams):
     direction: str = Field(..., description="'up', 'down', or 'mute'")
-    amount: float = Field(0.10, description="Fractional step (0.0–1.0), default 0.10")
+    amount: float = Field(0.10, description="Fractional step (0.0-1.0), default 0.10")
 
 
 class BrowserActionParams(ToolParams):
@@ -112,7 +125,7 @@ class BrowserActionParams(ToolParams):
         "scroll_bottom, bookmark, bookmark_manager, history, bookmarks, "
         "downloads, dev_tools, page_source, clear_data, find_on_page, "
         "save_page, print_page, hard_refresh, stop_loading, browser_task_manager, "
-        "switch_tab"
+        "switch_tab, reset_zoom"
     ))
     tab_number: Optional[int] = Field(None, description="Tab number (1-9) for switch_tab action")
 
@@ -169,10 +182,6 @@ class GeneralQAParams(ToolParams):
     question: str = Field(..., description="The question or conversational input to answer")
 
 
-class TabSwitchParams(ToolParams):
-    tab_number: int = Field(..., description="Tab number to switch to (1-9)")
-
-
 # ---------------------------------------------------------------------------
 # Tool implementation functions
 # ---------------------------------------------------------------------------
@@ -190,14 +199,25 @@ def _open_web(url_or_query: str, browser: Optional[str] = None) -> str:
 
 
 def _close_app(target: str) -> str:
+    """
+    Delegates to Automation_Brain.close() which expects a full command string
+    containing the word 'close' so it can strip it and extract the target.
+    """
     from Automation.Automation_Brain import close
-    close(target)
+    # close() strips the word "close" from the command, so we must include it
+    cmd = f"close {target}" if not target.lower().startswith("close") else target
+    close(cmd)
     return f"Closed {target}."
 
 
 def _window_state(action: str, target: Optional[str] = None) -> str:
+    """
+    Delegates to Automation_Brain.manage_window_state() which parses
+    'maximize'/'minimize' from the command string.
+    """
     from Automation.Automation_Brain import manage_window_state
-    cmd = f"{action} {target or ''}".strip()
+    # manage_window_state() looks for 'maximize'/'minimize' in the command
+    cmd = f"{action} {target}".strip() if target else action
     manage_window_state(cmd)
     return f"{action.capitalize()}d {target or 'active window'}."
 
@@ -280,38 +300,38 @@ def _browser_action(action: str, tab_number: Optional[int] = None) -> str:
     import pyautogui
 
     _MAP = {
-        "new_tab": lambda: pyautogui.hotkey("ctrl", "t"),
-        "close_tab": lambda: pyautogui.hotkey("ctrl", "w"),
-        "close_window": lambda: pyautogui.hotkey("ctrl", "shift", "w"),
-        "next_tab": lambda: pyautogui.hotkey("ctrl", "tab"),
-        "previous_tab": lambda: pyautogui.hotkey("ctrl", "shift", "tab"),
-        "zoom_in": lambda: pyautogui.hotkey("ctrl", "+"),
-        "zoom_out": lambda: pyautogui.hotkey("ctrl", "-"),
-        "refresh": lambda: pyautogui.hotkey("ctrl", "r"),
-        "hard_refresh": lambda: pyautogui.hotkey("ctrl", "shift", "r"),
-        "go_back": lambda: pyautogui.hotkey("alt", "left"),
-        "go_forward": lambda: pyautogui.hotkey("alt", "right"),
-        "full_screen": lambda: pyautogui.press("f11"),
-        "private_window": lambda: pyautogui.hotkey("ctrl", "shift", "n"),
-        "reopen_tab": lambda: pyautogui.hotkey("ctrl", "shift", "t"),
-        "new_window": lambda: pyautogui.hotkey("ctrl", "n"),
-        "address_bar": lambda: pyautogui.hotkey("ctrl", "l"),
-        "scroll_top": lambda: pyautogui.press("home"),
-        "scroll_bottom": lambda: pyautogui.press("end"),
-        "bookmark": lambda: pyautogui.hotkey("ctrl", "d"),
-        "bookmark_manager": lambda: pyautogui.hotkey("ctrl", "shift", "o"),
-        "history": lambda: pyautogui.hotkey("ctrl", "h"),
-        "bookmarks": lambda: pyautogui.hotkey("ctrl", "b"),
-        "downloads": lambda: pyautogui.hotkey("ctrl", "j"),
-        "dev_tools": lambda: pyautogui.press("f12"),
-        "page_source": lambda: pyautogui.hotkey("ctrl", "u"),
-        "clear_data": lambda: pyautogui.hotkey("ctrl", "shift", "delete"),
-        "find_on_page": lambda: pyautogui.hotkey("ctrl", "f"),
-        "save_page": lambda: pyautogui.hotkey("ctrl", "s"),
-        "print_page": lambda: pyautogui.hotkey("ctrl", "p"),
-        "stop_loading": lambda: pyautogui.press("esc"),
+        "new_tab":              lambda: pyautogui.hotkey("ctrl", "t"),
+        "close_tab":            lambda: pyautogui.hotkey("ctrl", "w"),
+        "close_window":         lambda: pyautogui.hotkey("ctrl", "shift", "w"),
+        "next_tab":             lambda: pyautogui.hotkey("ctrl", "tab"),
+        "previous_tab":         lambda: pyautogui.hotkey("ctrl", "shift", "tab"),
+        "zoom_in":              lambda: pyautogui.hotkey("ctrl", "+"),
+        "zoom_out":             lambda: pyautogui.hotkey("ctrl", "-"),
+        "refresh":              lambda: pyautogui.hotkey("ctrl", "r"),
+        "hard_refresh":         lambda: pyautogui.hotkey("ctrl", "shift", "r"),
+        "go_back":              lambda: pyautogui.hotkey("alt", "left"),
+        "go_forward":           lambda: pyautogui.hotkey("alt", "right"),
+        "full_screen":          lambda: pyautogui.press("f11"),
+        "private_window":       lambda: pyautogui.hotkey("ctrl", "shift", "n"),
+        "reopen_tab":           lambda: pyautogui.hotkey("ctrl", "shift", "t"),
+        "new_window":           lambda: pyautogui.hotkey("ctrl", "n"),
+        "address_bar":          lambda: pyautogui.hotkey("ctrl", "l"),
+        "scroll_top":           lambda: pyautogui.press("home"),
+        "scroll_bottom":        lambda: pyautogui.press("end"),
+        "bookmark":             lambda: pyautogui.hotkey("ctrl", "d"),
+        "bookmark_manager":     lambda: pyautogui.hotkey("ctrl", "shift", "o"),
+        "history":              lambda: pyautogui.hotkey("ctrl", "h"),
+        "bookmarks":            lambda: pyautogui.hotkey("ctrl", "b"),
+        "downloads":            lambda: pyautogui.hotkey("ctrl", "j"),
+        "dev_tools":            lambda: pyautogui.press("f12"),
+        "page_source":          lambda: pyautogui.hotkey("ctrl", "u"),
+        "clear_data":           lambda: pyautogui.hotkey("ctrl", "shift", "delete"),
+        "find_on_page":         lambda: pyautogui.hotkey("ctrl", "f"),
+        "save_page":            lambda: pyautogui.hotkey("ctrl", "s"),
+        "print_page":           lambda: pyautogui.hotkey("ctrl", "p"),
+        "stop_loading":         lambda: pyautogui.press("esc"),
         "browser_task_manager": lambda: pyautogui.hotkey("shift", "esc"),
-        "reset_zoom": lambda: pyautogui.hotkey("ctrl", "0"),
+        "reset_zoom":           lambda: pyautogui.hotkey("ctrl", "0"),
     }
 
     if action == "switch_tab" and tab_number is not None:
@@ -330,7 +350,6 @@ def _browser_action(action: str, tab_number: Optional[int] = None) -> str:
 
 def _search(query: str) -> str:
     import pyautogui
-    import time
     pyautogui.press("/")
     time.sleep(0.3)
     pyautogui.write(query)
@@ -447,7 +466,10 @@ class ToolRegistry:
     def _register_all(self):
         self._register(Tool(
             name="open_app",
-            description="Open a desktop application by name (e.g. Chrome, Spotify, Notepad, VS Code, Discord).",
+            description=(
+                "Open a desktop application by name "
+                "(e.g. Chrome, Spotify, Notepad, VS Code, Discord, Calculator)."
+            ),
             params_model=OpenAppParams,
             _fn=_open_app,
         ))
@@ -459,13 +481,19 @@ class ToolRegistry:
         ))
         self._register(Tool(
             name="close_app",
-            description="Close an application, browser tab, or window by name. Use 'current' to close the active window.",
+            description=(
+                "Close an application, browser tab, or window by name. "
+                "Use 'current' to close the active window."
+            ),
             params_model=CloseAppParams,
             _fn=_close_app,
         ))
         self._register(Tool(
             name="window_state",
-            description="Maximize or minimize a window. Specify the app name or leave empty for the active window.",
+            description=(
+                "Maximize or minimize a window. "
+                "Specify the app name or leave empty for the active window."
+            ),
             params_model=WindowStateParams,
             _fn=_window_state,
         ))
@@ -501,8 +529,8 @@ class ToolRegistry:
             name="volume_control",
             description=(
                 "Adjust system volume. Direction: 'up', 'down', or 'mute'. "
-                "Understands natural language like 'it's too loud' → down, "
-                "'I can't hear' → up."
+                "Understands natural language like 'it is too loud' -> down, "
+                "'I cannot hear' -> up."
             ),
             params_model=VolumeParams,
             _fn=_volume,
@@ -547,13 +575,19 @@ class ToolRegistry:
         ))
         self._register(Tool(
             name="social_media",
-            description="Perform an action on Instagram or Facebook (post, like, follow, etc.).",
+            description=(
+                "Perform an action on Instagram or Facebook "
+                "(post, like, follow, open profile, etc.)."
+            ),
             params_model=SocialMediaParams,
             _fn=_social_media,
         ))
         self._register(Tool(
             name="youtube_action",
-            description="Control YouTube playback: play, pause, skip, like, subscribe, etc.",
+            description=(
+                "Control YouTube playback: play, pause, skip, like, subscribe, "
+                "go fullscreen, etc."
+            ),
             params_model=YouTubeParams,
             _fn=_youtube,
         ))
@@ -569,13 +603,19 @@ class ToolRegistry:
         ))
         self._register(Tool(
             name="trip_planner",
-            description="Plan a trip or vacation itinerary. Handles multi-turn conversation.",
+            description=(
+                "Plan a trip or vacation itinerary. "
+                "Handles multi-turn conversation for destination, dates, budget, etc."
+            ),
             params_model=TripPlannerParams,
             _fn=_trip_planner,
         ))
         self._register(Tool(
             name="transport_booking",
-            description="Book or search for flights, trains, or bus tickets.",
+            description=(
+                "Book or search for flights, trains, or bus tickets. "
+                "Handles origin, destination, date, and passenger details."
+            ),
             params_model=TransportBookingParams,
             _fn=_transport_booking,
         ))
@@ -598,7 +638,7 @@ class ToolRegistry:
             name="general_qa",
             description=(
                 "Answer a general knowledge question, have a conversation, "
-                "or handle any request that doesn't match a specific automation tool."
+                "or handle any request that does not match a specific automation tool."
             ),
             params_model=GeneralQAParams,
             _fn=_general_qa,
@@ -611,7 +651,7 @@ class ToolRegistry:
     def get(self, name: str) -> Optional[Tool]:
         return self._tools.get(name)
 
-    def all_tools(self) -> list[Tool]:
+    def all_tools(self) -> List[Tool]:
         return list(self._tools.values())
 
     def schema_for_prompt(self) -> List[Dict]:
@@ -625,8 +665,11 @@ class ToolRegistry:
         return tool.execute(**args)
 
 
+# ---------------------------------------------------------------------------
 # Module-level singleton
-_registry = None  # type: Optional[ToolRegistry]
+# ---------------------------------------------------------------------------
+
+_registry: Optional[ToolRegistry] = None
 
 
 def get_registry() -> ToolRegistry:

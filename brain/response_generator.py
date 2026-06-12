@@ -27,15 +27,16 @@ Public API
     speak_error(apology: str)
 """
 
-
 import datetime
 import logging
 import os
 import random
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Offline fallback templates
@@ -47,6 +48,8 @@ _ONLINE_TEMPLATES = [
     "All systems are online. How can I help you today, Sir?",
     "I'm online and fully operational, Sir.",
     "Optimus is ready. What would you like to do, Sir?",
+    "Systems are up, Sir. Ready when you are.",
+    "Good {tod}. I'm online and listening, Sir.",
 ]
 
 _OFFLINE_TEMPLATES = [
@@ -54,9 +57,10 @@ _OFFLINE_TEMPLATES = [
     "No network detected, Sir. My cloud features are unavailable.",
     "I'm offline, Sir. Please check your Wi-Fi connection.",
     "Sir, I cannot reach the internet. Some features will be limited.",
+    "Offline mode active, Sir. Basic commands are still available.",
 ]
 
-_SUCCESS_TEMPLATES = {
+_SUCCESS_TEMPLATES: Dict[str, List[str]] = {
     "open_app":       ["Opened {app_name}, Sir.", "Sure, {app_name} is now open."],
     "open_website":   ["Opening {url_or_query} now.", "Sure, launching {url_or_query}."],
     "close_app":      ["Closed {target}, Sir.", "Done, {target} has been closed."],
@@ -134,7 +138,7 @@ class ResponseContext:
     utterance: str = ""                    # Original user utterance
     history: List[Dict] = field(default_factory=list)
     user_name: str = "Sir"
-    is_conversational: bool = False        # True → output IS the answer
+    is_conversational: bool = False        # True -> output IS the answer
     conversational_answer: str = ""
 
 
@@ -182,8 +186,12 @@ def generate_response(ctx: ResponseContext) -> str:
     try:
         from brain.llm_provider import llm_chat
 
-        args_summary = ", ".join(f"{k}={v}" for k, v in ctx.args.items() if v is not None)
-        result_summary = str(ctx.output)[:200] if ctx.output else (ctx.apology or "no output")
+        args_summary = ", ".join(
+            f"{k}={v}" for k, v in ctx.args.items() if v is not None
+        )
+        result_summary = (
+            str(ctx.output)[:200] if ctx.output else (ctx.apology or "no output")
+        )
 
         system_prompt = _RESPONSE_SYSTEM_PROMPT.format(
             user_name=ctx.user_name,
@@ -202,7 +210,9 @@ def generate_response(ctx: ResponseContext) -> str:
         return response
 
     except Exception as exc:
-        logger.warning("LLM response generation failed: %s. Using template.", exc)
+        logger.warning(
+            "LLM response generation failed: %s. Using template.", exc
+        )
         return _offline_fallback_response(
             tool_name=ctx.tool_name,
             args=ctx.args,
@@ -212,9 +222,8 @@ def generate_response(ctx: ResponseContext) -> str:
         )
 
 
-def speak_response(ctx: ResponseContext):
+def speak_response(ctx: ResponseContext) -> None:
     """Generate a response and speak it via Fast_DF_TTS.speak_stream."""
-    import re
     from TextToSpeech.Fast_DF_TTS import speak_stream, speak
 
     text = generate_response(ctx)
@@ -222,14 +231,18 @@ def speak_response(ctx: ResponseContext):
         return
 
     # Split into sentences for streaming
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+|\n+", text)
+        if s.strip()
+    ]
     if sentences:
         speak_stream(sentences)
     else:
         speak(text)
 
 
-def speak_startup(online: bool, user_name: str = "Sir"):
+def speak_startup(online: bool, user_name: str = "Sir") -> None:
     """
     Speak the startup announcement (replaces online_dlg / offline_dlg).
     Uses LLM if available, otherwise falls back to templates.
@@ -242,11 +255,16 @@ def speak_startup(online: bool, user_name: str = "Sir"):
         try:
             from brain.llm_provider import llm_chat
             prompt = (
-                f"Generate a single short startup greeting for Optimus, a Windows voice assistant. "
+                f"Generate a single short startup greeting for Optimus, "
+                f"a Windows voice assistant. "
                 f"Address the user as '{user_name}'. Time of day: {tod}. "
                 f"Confirm you are online and ready. Max 15 words. No markdown."
             )
-            msg = llm_chat([{"role": "user", "content": prompt}], temperature=0.9, max_tokens=40)
+            msg = llm_chat(
+                [{"role": "user", "content": prompt}],
+                temperature=0.9,
+                max_tokens=40,
+            )
             speak(msg.strip().replace("*", ""))
             return
         except Exception:
@@ -258,7 +276,7 @@ def speak_startup(online: bool, user_name: str = "Sir"):
         speak(template.format(user_name=user_name))
 
 
-def speak_error(apology: str, user_name: str = "Sir"):
+def speak_error(apology: str, user_name: str = "Sir") -> None:
     """Speak a contextual error/apology message."""
     from TextToSpeech.Fast_DF_TTS import speak
     template = random.choice(_FAILURE_TEMPLATES)
